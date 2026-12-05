@@ -9,11 +9,13 @@ shows the camera, and drives. Nothing else.
 
 ## Install
 
-APK: `app/build/outputs/apk/release/app-release.apk`. Copy it to an Android 10+ phone and open it,
-allowing "install unknown apps" when asked. You can also install it over USB:
+This app isn't on any app store. Download the APK from the
+[latest release](https://github.com/IanNorris/lhcar-controller/releases/latest), or from the artifacts of any
+[Build APK run](https://github.com/IanNorris/lhcar-controller/actions/workflows/build.yml).
+Open it on an Android 10+ phone and allow "install unknown apps" when asked. You can also install it over USB:
 
 ```
-adb install -r app/build/outputs/apk/release/app-release.apk
+adb install -r lhcar-controller-<version>.apk
 ```
 
 ## Using it
@@ -60,6 +62,9 @@ not on the car.
 
 `build.sh` uses JDK 17 and Gradle from nix, and uses `$ANDROID_HOME` for the Android SDK (default `/data/android-sdk`).
 You can also open the project in Android Studio.
+
+GitHub Actions runs the tests and builds the APK on every push. Pushing a tag such as `v1.0.0` also publishes a
+release with the APK attached.
 
 - `proto/`: plain-Kotlin protocol code (one driver per board, RTSP/RTP, JPEG rebuilding, FH crypto), plus tests.
   The tests run every driver except XR872 against a fake car on localhost.
