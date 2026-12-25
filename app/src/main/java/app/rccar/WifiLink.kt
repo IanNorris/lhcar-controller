@@ -35,6 +35,8 @@ class WifiLink(context: Context, private val listener: Listener) {
     private val prefs = ctx.getSharedPreferences("car", Context.MODE_PRIVATE)
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var current: Network? = null
+    private val lowLatencyLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "rccar:drive")
+        .apply { setReferenceCounted(false) }
     @Volatile var bssid: String? = null
         private set
 
@@ -45,6 +47,19 @@ class WifiLink(context: Context, private val listener: Listener) {
                 if (v == null) clear() else putString("ssid", v.ssid).putString("pass", v.password).putString("bssid", v.bssid)
             }.apply()
         }
+
+    /** While on, Android keeps the WiFi radio out of power save, which otherwise delays and drops packets. */
+    fun setLowLatency(on: Boolean) {
+        try {
+            if (on) {
+                lowLatencyLock.acquire()
+            } else if (lowLatencyLock.isHeld) {
+                lowLatencyLock.release()
+            }
+        } catch (e: RuntimeException) {
+            listener.onWifiStatus("Low-latency WiFi unavailable: ${e.message}")
+        }
+    }
 
     fun connect(car: SavedCar) {
         release()

@@ -1,5 +1,6 @@
 package app.rccar.proto
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -24,6 +25,12 @@ class UdpJpegReassembler(private val bk: Boolean, var key: Int = 0) {
     private var pos = 0
     private var frameId = -1
     private var lastPkt = -1
+    private var assembling = false // a frame is being assembled
+    private var settledId = -1 // frame already delivered or counted as incomplete
+
+    /** Frames that were seen but could not be completed. */
+    var incomplete = 0L
+        private set
 
     fun feed(d: ByteArray, len: Int, out: (ByteArray, Int, Int) -> Unit) {
         if (len < 4) return
@@ -31,34 +38,55 @@ class UdpJpegReassembler(private val bk: Boolean, var key: Int = 0) {
         if (len != 1472 && !last) return
         val fid = d[0].u
         val pn = d[2].u
+        if (assembling && fid == frameId && pn == lastPkt) return // duplicated datagram
         if (pn == 1) {
-            pos = 0; frameId = fid; lastPkt = 1
-        } else if ((lastPkt + 1) % 256 != pn) {
-            lastPkt = -1
+            if (assembling) lose(frameId)
+            settledId = -1
+            pos = 0; frameId = fid; assembling = true
+        } else if (!assembling || fid != frameId || (lastPkt + 1) % 256 != pn) {
+            if (assembling) lose(frameId)
+            lose(fid)
             return
         }
         lastPkt = pn
-        if (frameId != fid) return
         if (bk) descramble(d, pn, len, key)
         val n = len - 4
         if (pos + n >= buf.size) {
-            pos = 0
+            lose(fid)
             return
         }
         System.arraycopy(d, 4, buf, pos, n)
         pos += n
-        if (!last || pos < 7) return
-        if (buf[0].u != 0xFF || buf[1].u != 0xD8) return
-        if (bk) {
-            if (buf[pos - 7].u == 0xFF && buf[pos - 6].u == 0xD9) out(buf, 0, pos - 5)
-        } else {
-            // XR872 frames end in FF D9; tolerate a few trailing bytes just in case.
-            var end = pos
-            while (end >= 2 && pos - end < 16) {
-                if (buf[end - 2].u == 0xFF && buf[end - 1].u == 0xD9) { out(buf, 0, end); return }
-                end--
-            }
+        if (!last) return
+        val end = jpegEnd()
+        if (end < 0) {
+            lose(fid)
+            return
         }
+        assembling = false
+        settledId = fid
+        out(buf, 0, end)
+    }
+
+    /** Length of the JPEG in [buf] without trailing bytes, or -1 if it isn't a complete JPEG. */
+    private fun jpegEnd(): Int {
+        if (pos < 7 || buf[0].u != 0xFF || buf[1].u != 0xD8) return -1
+        if (bk) return if (buf[pos - 7].u == 0xFF && buf[pos - 6].u == 0xD9) pos - 5 else -1
+        // XR872 frames end in FF D9; tolerate a few trailing bytes just in case.
+        var end = pos
+        while (end >= 2 && pos - end < 16) {
+            if (buf[end - 2].u == 0xFF && buf[end - 1].u == 0xD9) return end
+            end--
+        }
+        return -1
+    }
+
+    /** Gives up on frame [fid], counting it once however many of its datagrams still turn up. */
+    private fun lose(fid: Int) {
+        assembling = false
+        if (fid == settledId) return
+        settledId = fid
+        incomplete++
     }
 
     companion object {
@@ -73,9 +101,11 @@ class UdpJpegReassembler(private val bk: Boolean, var key: Int = 0) {
 /**
  * BK boards, phone on 192.168.18.x. One UDP socket to :7080 for MAC query + drive frames
  * (drive frames XORed with key = sum(MAC) & 0xFF); video via UDP :7070 (`20 36 01` start, `20 37` stop).
+ * A video stall restarts only the video socket, so the car can still be driven meanwhile.
  */
 class BkDriver(sink: VideoSink, logger: Logger, private val ip: String) : CarDriver(sink, logger) {
     override val name = "BK"
+    override val countsIncomplete get() = true
 
     @Volatile private var ctl: DatagramSocket? = null
     @Volatile private var key = 0
@@ -102,7 +132,21 @@ class BkDriver(sink: VideoSink, logger: Logger, private val ip: String) : CarDri
             ctl = sock
             try {
                 launch { drain(sock) }
-                video()
+                var failures = 0
+                while (true) {
+                    val before = framesReceived
+                    try {
+                        video()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: IOException) {
+                        log("video: ${e.message}; restarting video only")
+                    }
+                    failures = if (framesReceived == before) failures + 1 else 0
+                    if (failures >= 4) throw IOException("video isn't coming back")
+                    delay(2200)
+                    requestMac(sock) // the original app asks again before every video start; drain() reads the reply
+                }
             } finally {
                 ctl = null
             }
@@ -113,10 +157,7 @@ class BkDriver(sink: VideoSink, logger: Logger, private val ip: String) : CarDri
         val pkt = DatagramPacket(ByteArray(1024), 1024)
         while (true) {
             coroutineContext.ensureActive()
-            for (seq in 1..3) {
-                val q = cc5aFrame(seq, 0x05, byteArrayOf(0x01))
-                sock.send(DatagramPacket(q, q.size, dev))
-            }
+            requestMac(sock)
             val until = System.currentTimeMillis() + 500
             while (System.currentTimeMillis() < until) {
                 try {
@@ -125,40 +166,62 @@ class BkDriver(sink: VideoSink, logger: Logger, private val ip: String) : CarDri
                 } catch (_: SocketTimeoutException) {
                     break
                 }
-                val d = pkt.data
-                if (pkt.length >= 12 && d[0].u == 0xCC && d[1].u == 0x5A && d[3].u == 0x05 && d[4].u == 0x07) {
-                    return d.copyOfRange(5, 11)
-                }
+                parseMac(pkt)?.let { return it }
             }
         }
+    }
+
+    private fun requestMac(sock: DatagramSocket) {
+        for (seq in 1..3) {
+            val q = cc5aFrame(seq, 0x05, byteArrayOf(0x01))
+            sock.send(DatagramPacket(q, q.size, dev))
+        }
+    }
+
+    private fun parseMac(pkt: DatagramPacket): ByteArray? {
+        val d = pkt.data
+        val ok = pkt.length >= 12 && d[0].u == 0xCC && d[1].u == 0x5A && d[3].u == 0x05 && d[4].u == 0x07
+        return if (ok) d.copyOfRange(5, 11) else null
     }
 
     private fun drain(sock: DatagramSocket) {
         val pkt = DatagramPacket(ByteArray(1024), 1024)
         while (!sock.isClosed) {
-            try { pkt.length = 1024; sock.receive(pkt) } catch (_: SocketTimeoutException) { }
+            try { pkt.length = 1024; sock.receive(pkt) } catch (_: SocketTimeoutException) { continue }
+            parseMac(pkt)?.let { mac -> key = mac.sumOf { it.u } and 0xFF }
         }
     }
 
     private suspend fun video() {
         DatagramSocket().session { vs ->
             vs.soTimeout = 500
+            // Each JPEG arrives as a burst of datagrams; leave room for several (the OS may cap this).
+            vs.receiveBufferSize = 1 shl 20
             val dst = InetSocketAddress(ip, VIDEO_PORT)
             delay(10)
             vs.send(DatagramPacket(START, START.size, dst))
-            log("video requested")
+            log("video requested (receive buffer ${vs.receiveBufferSize / 1024} KB)")
+            // The loop below never suspends, so it stays on this thread until the finally block.
+            val thread = Thread.currentThread()
+            val oldPriority = thread.priority
+            thread.priority = Thread.MAX_PRIORITY
             try {
                 val re = UdpJpegReassembler(bk = true, key = key)
+                val incompleteBefore = framesIncomplete
                 val pkt = DatagramPacket(ByteArray(14720), 14720)
                 val start = System.currentTimeMillis()
                 while (true) {
                     coroutineContext.ensureActive()
                     var got = true
                     try { pkt.length = 14720; vs.receive(pkt) } catch (_: SocketTimeoutException) { got = false }
-                    if (got) re.feed(pkt.data, pkt.length) { b, o, l -> frameArrived(); sink.onJpeg(b, o, l) }
+                    if (got) {
+                        re.feed(pkt.data, pkt.length) { b, o, l -> frameArrived(); sink.onJpeg(b, o, l) }
+                        framesIncomplete = incompleteBefore + re.incomplete
+                    }
                     if (System.currentTimeMillis() - maxOf(lastFrameAt, start) > 3000) throw IOException("no video for 3s")
                 }
             } finally {
+                thread.priority = oldPriority
                 try { vs.send(DatagramPacket(STOP, STOP.size, dst)) } catch (_: IOException) { }
             }
         }

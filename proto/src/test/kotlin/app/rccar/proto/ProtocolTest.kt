@@ -97,6 +97,23 @@ class ProtocolTest {
         fragment(jpeg, frameId = 2).forEach { re.feed(it, it.size) { b, o, l -> outs += b.copyOfRange(o, o + l) } }
         assertEquals(1, outs.size)
         assertArrayEquals(jpeg, outs[0])
+        assertEquals(1L, re.incomplete)
+    }
+
+    @Test fun reassemblyCountsEachLostFrameOnce() {
+        val jpeg = realJpeg(640, 480)
+        fun frame(id: Int) = fragment(jpeg, frameId = id)
+        assertTrue(frame(1).size >= 4)
+        val re = UdpJpegReassembler(bk = false)
+        var good = 0
+        fun play(pkts: List<ByteArray>) = pkts.forEach { re.feed(it, it.size) { _, _, _ -> good++ } }
+        play(frame(1).drop(1)) // first packet lost
+        play(frame(2).dropLast(1)) // last packet lost
+        play(frame(3).filterIndexed { i, _ -> i != 1 }) // middle packet lost
+        play(frame(4).flatMap { listOf(it, it) }) // every packet duplicated: still fine
+        play(frame(5))
+        assertEquals(2, good)
+        assertEquals(3L, re.incomplete)
     }
 
     @Test fun rfc2435DepacketizerRebuildsDecodableJpeg() {

@@ -44,6 +44,14 @@ abstract class CarDriver(protected val sink: VideoSink, private val logger: Logg
     var framesReceived = 0L
         private set
 
+    /** Frames that started arriving but had to be thrown away (lost packets), if [countsIncomplete]. */
+    @Volatile
+    var framesIncomplete = 0L
+        protected set
+
+    /** Whether this board's driver can tell when a frame was lost. */
+    open val countsIncomplete: Boolean get() = false
+
     protected fun frameArrived() {
         lastFrameAt = System.currentTimeMillis()
         framesReceived++

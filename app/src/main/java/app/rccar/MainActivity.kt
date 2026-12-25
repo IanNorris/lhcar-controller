@@ -110,12 +110,14 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     override fun onStart() {
         super.onStart()
         foreground = true
+        wifi.setLowLatency(true)
         carIp?.let { startDriver(it) }
     }
 
     override fun onStop() {
         super.onStop()
         foreground = false
+        wifi.setLowLatency(false)
         stopDriver()
     }
 
@@ -247,15 +249,26 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     }
 
     private fun startStatusLoop() = scope.launch {
+        var last: CarDriver? = null
         var lastFrames = 0L
+        var lastIncomplete = 0L
+        var lastShown = 0L
         while (isActive) {
             delay(1000)
             val d = driver
-            val fps = if (d != null) d.framesReceived - lastFrames else 0
-            lastFrames = d?.framesReceived ?: 0
+            if (d !== last) { last = d; lastFrames = 0; lastIncomplete = 0 }
+            val frames = d?.framesReceived ?: 0L
+            val incomplete = d?.framesIncomplete ?: 0L
+            val shown = jpegView.framesShown
+            val fps = frames - lastFrames
+            val lost = incomplete - lastIncomplete
+            val shownFps = shown - lastShown
+            lastFrames = frames; lastIncomplete = incomplete; lastShown = shown
             status.text = when {
                 d == null -> wifiText.ifEmpty { "Not connected" }
-                d.framesReceived == 0L -> "${d.name}: connecting video…"
+                frames == 0L && incomplete == 0L -> "${d.name}: connecting video…"
+                // Complete frames, frames lost to missing packets, frames actually drawn.
+                d.countsIncomplete -> "${d.name}: $fps fps · $lost incomplete · $shownFps shown"
                 else -> "${d.name}: $fps fps"
             }
         }

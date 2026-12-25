@@ -170,10 +170,18 @@ class JpegView(context: Context) : View(context) {
     @Volatile private var running = true
     private var recycleBuf: ByteArray? = null
 
+    // The last two bitmaps drawn may still be in use by the render thread, so they are never decoded into.
+    private var drawn: Bitmap? = null
+    private var drawnBefore: Bitmap? = null
+    @Volatile var framesShown = 0L
+        private set
+
     private val decoder = Thread({
         var spare = ByteArray(0)
+        val pool = arrayOfNulls<Bitmap>(4) // at most 3 are shown/drawn, so one is always free
         while (running) {
             val len: Int
+            val slot: Int
             synchronized(lock) {
                 while (pending == null && running) lock.wait()
                 if (!running) return@Thread
@@ -183,12 +191,25 @@ class JpegView(context: Context) : View(context) {
                 if (spare.size < len) spare = ByteArray(len)
                 System.arraycopy(p, 0, spare, 0, len)
                 recycleBuf = p
+                slot = pool.indexOfFirst { it == null || (it !== shown && it !== drawn && it !== drawnBefore) }
             }
-            val bmp = runCatching { BitmapFactory.decodeByteArray(spare, 0, len) }.getOrNull() ?: continue
+            val bmp = decode(spare, len, pool[slot]) ?: continue
+            pool[slot] = bmp
             synchronized(lock) { shown = bmp }
             postInvalidate()
         }
     }, "jpeg-decode").apply { isDaemon = true; start() }
+
+    /** Decodes into [reuse] when possible; a different frame size needs a new bitmap. */
+    private fun decode(data: ByteArray, len: Int, reuse: Bitmap?): Bitmap? {
+        val opts = BitmapFactory.Options().apply { inMutable = true; inBitmap = reuse }
+        return try {
+            BitmapFactory.decodeByteArray(data, 0, len, opts)
+        } catch (_: IllegalArgumentException) {
+            opts.inBitmap = null
+            runCatching { BitmapFactory.decodeByteArray(data, 0, len, opts) }.getOrNull()
+        }
+    }
 
     fun submit(data: ByteArray, off: Int, len: Int) = synchronized(lock) {
         var b = recycleBuf
@@ -211,7 +232,11 @@ class JpegView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        val bmp = synchronized(lock) { shown } ?: return
+        val bmp = synchronized(lock) {
+            val b = shown ?: return
+            if (b !== drawn) { drawnBefore = drawn; drawn = b; framesShown++ }
+            b
+        }
         val s = minOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
         val w = (bmp.width * s).toInt()
         val h = (bmp.height * s).toInt()
