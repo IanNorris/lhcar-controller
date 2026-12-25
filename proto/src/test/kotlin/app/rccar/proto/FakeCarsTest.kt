@@ -139,6 +139,45 @@ class FakeCarsTest {
         assertEquals(drive.toHex(), controls.peek().toHex())
     }
 
+    @Test fun bkKeepsDrivingWhileVideoRestarts() {
+        val mac = byteArrayOf(0x12, 0x34, 0x56, 0x78, 0x9a.toByte(), 0xbc.toByte())
+        val key = 0x6A
+        val controlTimes = CopyOnWriteArrayList<Long>()
+        val starts = java.util.concurrent.atomic.AtomicInteger()
+        val jpeg = ProtocolTest.realJpeg(320, 240)
+        val ctl = DatagramSocket(InetSocketAddress(lo, 7080))
+        val vid = DatagramSocket(InetSocketAddress(lo, 7070))
+        thread(isDaemon = true) {
+            val p = DatagramPacket(ByteArray(2048), 2048)
+            while (!ctl.isClosed) try {
+                p.length = 2048; ctl.receive(p)
+                if (p.length == 7) {
+                    val r = byteArrayOf(0xCC.toByte(), 0x5A, p.data[2], 0x05, 0x07) + mac + byteArrayOf(0)
+                    ctl.send(DatagramPacket(r, r.size, p.socketAddress))
+                } else if (p.length == 8) controlTimes += System.nanoTime() / 1_000_000
+            } catch (_: Exception) { }
+        }
+        thread(isDaemon = true) {
+            // Every start request gets three frames, then the video stalls.
+            val p = DatagramPacket(ByteArray(64), 64)
+            while (!vid.isClosed) try {
+                p.length = 64; vid.receive(p)
+                if (p.length != 3) continue
+                starts.incrementAndGet()
+                for (f in 1..3) {
+                    ProtocolTest.fragment(jpeg + ByteArray(5), f) { pkt, pn -> UdpJpegReassembler.descramble(pkt, pn, pkt.size, key) }
+                        .forEach { vid.send(DatagramPacket(it, it.size, p.socketAddress)) }
+                }
+            } catch (_: Exception) { }
+        }
+        val sink = Sink()
+        try {
+            drive(BkDriver(sink, log, lo), timeoutMs = 20_000) { starts.get() >= 2 && sink.jpeg.size >= 4 }
+        } finally { ctl.close(); vid.close() }
+        val longestGap = controlTimes.zipWithNext { a, b -> b - a }.max()
+        assertTrue("no control for $longestGap ms", longestGap < 1000)
+    }
+
     @Test fun fh() {
         val codec = FhCodec(ChipDetector.FH_KEY)
         val controls = ConcurrentLinkedQueue<ByteArray>()

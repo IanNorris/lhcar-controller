@@ -97,6 +97,55 @@ class ProtocolTest {
         fragment(jpeg, frameId = 2).forEach { re.feed(it, it.size) { b, o, l -> outs += b.copyOfRange(o, o + l) } }
         assertEquals(1, outs.size)
         assertArrayEquals(jpeg, outs[0])
+        assertEquals(1L, re.incomplete)
+    }
+
+    @Test fun reassemblyCountsEachLostFrameOnce() {
+        val jpeg = realJpeg(640, 480)
+        fun frame(id: Int) = fragment(jpeg, frameId = id)
+        assertTrue(frame(1).size >= 4)
+        val re = UdpJpegReassembler(bk = false)
+        var good = 0
+        fun play(pkts: List<ByteArray>) = pkts.forEach { re.feed(it, it.size) { _, _, _ -> good++ } }
+        play(frame(1).drop(1)) // first packet lost
+        play(frame(2).dropLast(1)) // last packet lost
+        play(frame(3).filterIndexed { i, _ -> i != 1 }) // middle packet lost
+        play(frame(4).flatMap { listOf(it, it) }) // every packet duplicated: still fine
+        play(frame(5))
+        assertEquals(2, good)
+        assertEquals(3L, re.incomplete)
+    }
+
+    @Test fun reassemblyAcceptsOutOfOrderPackets() {
+        val jpeg = realJpeg(640, 480)
+        val re = UdpJpegReassembler(bk = false)
+        val outs = ArrayList<ByteArray>()
+        fun play(pkts: List<ByteArray>) = pkts.forEach { re.feed(it, it.size) { b, o, l -> outs += b.copyOfRange(o, o + l) } }
+        play(fragment(jpeg, frameId = 1))
+        play(fragment(jpeg, frameId = 2).reversed())
+        assertEquals(2, outs.size)
+        assertArrayEquals(jpeg, outs[1])
+        assertEquals(1L, re.reordered)
+        assertEquals(0L, re.incomplete)
+    }
+
+    @Test fun reassemblyHandsOutTheIntactStartOfABrokenFrame() {
+        val jpeg = realJpeg(640, 480)
+        val partials = ArrayList<ByteArray>()
+        val re = UdpJpegReassembler(bk = false) { b, o, l -> partials += b.copyOfRange(o, o + l) }
+        var good = 0
+        fun play(pkts: List<ByteArray>) = pkts.forEach { re.feed(it, it.size) { _, _, _ -> good++ } }
+        val broken = fragment(jpeg, frameId = 1)
+        val next = fragment(jpeg, frameId = 2)
+        play(broken.filterIndexed { i, _ -> i != 2 })
+        play(next.take(1))
+        play(listOf(broken[2])) // turns up too late: must not disturb the new frame
+        play(next.drop(1))
+        assertEquals(1, good)
+        assertEquals(1L, re.missing)
+        assertEquals(1, partials.size)
+        val intact = 2 * UdpJpegReassembler.CHUNK
+        assertArrayEquals(jpeg.copyOf(intact) + byteArrayOf(0xFF.toByte(), 0xD9.toByte()), partials[0])
     }
 
     @Test fun rfc2435DepacketizerRebuildsDecodableJpeg() {

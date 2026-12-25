@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Network
+import android.net.wifi.ScanResult
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -20,6 +21,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -55,6 +57,7 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     private lateinit var status: TextView
     private lateinit var logView: TextView
     private lateinit var speedButton: Button
+    private lateinit var repairButton: Button
     private lateinit var throttle: JoystickView
     private lateinit var steering: JoystickView
 
@@ -68,6 +71,7 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     private var carIp: String? = null
     private var wifiText = ""
     @Volatile private var speedLevel = 0
+    @Volatile private var repairFrames = true
     private var started = false
     private var foreground = false
     private val logLines = ArrayDeque<String>()
@@ -110,12 +114,14 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     override fun onStart() {
         super.onStart()
         foreground = true
+        wifi.setLowLatency(true)
         carIp?.let { startDriver(it) }
     }
 
     override fun onStop() {
         super.onStop()
         foreground = false
+        wifi.setLowLatency(false)
         stopDriver()
     }
 
@@ -148,31 +154,42 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
         log(text)
     }
 
+    /** The list refreshes by itself whenever Android has new scan results. */
     private fun showWifiPicker() {
-        wifi.startScan()
-        val results = wifi.scanResults()
-        val names = results.map { r ->
-            val ssid = WifiLink.ssidOf(r)
-            (if (WifiLink.looksLikeCar(ssid)) "🚗 " else "") + ssid + (if (WifiLink.isOpen(r)) "" else "  🔒")
-        }
-        val b = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Pick the car's WiFi")
-            .setNeutralButton("Rescan") { _, _ ->
-                wifi.startScan()
-                status.text = "Scanning…"
-                scope.launch { delay(3000); showWifiPicker() }
-            }
-            .setNegativeButton("Type name") { _, _ -> askText("WiFi name", false) { ssid -> askPassword(ssid, null, false) } }
-        if (names.isEmpty()) {
-            b.setMessage("No networks found yet. Turn the car on, make sure Location is enabled, then tap Rescan.")
-        } else {
-            b.setItems(names.toTypedArray()) { _, i ->
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        var results = emptyList<ScanResult>()
+        val names = ArrayAdapter<String>(builder.context, android.R.layout.simple_list_item_1)
+        val dialog = builder
+            .setTitle(PICKER_TITLE)
+            .setAdapter(names) { _, i ->
                 val r = results[i]
-                val ssid = WifiLink.ssidOf(r)
-                askPassword(ssid, r.BSSID, WifiLink.isOpen(r))
+                askPassword(WifiLink.ssidOf(r), r.BSSID, WifiLink.isOpen(r))
             }
+            .setNeutralButton("Rescan", null) // replaced below so that it doesn't close the dialog
+            .setNegativeButton("Type name") { _, _ -> askText("WiFi name", false) { ssid -> askPassword(ssid, null, false) } }
+            .create()
+        fun refresh() {
+            results = wifi.scanResults()
+            names.clear()
+            names.addAll(results.map { r ->
+                val ssid = WifiLink.ssidOf(r)
+                (if (WifiLink.looksLikeCar(ssid)) "🚗 " else "") + ssid + (if (WifiLink.isOpen(r)) "" else "  🔒")
+            })
         }
-        b.show()
+        fun scan() {
+            dialog.setTitle(if (wifi.startScan()) "Scanning…" else "Android is limiting scans; this list will update soon")
+        }
+        val watching = wifi.watchScanResults {
+            refresh()
+            dialog.setTitle(PICKER_TITLE)
+        }
+        // Android allows four scans every two minutes.
+        val rescans = scope.launch { while (isActive) { delay(31_000); scan() } }
+        dialog.setOnDismissListener { rescans.cancel(); watching.close() }
+        refresh()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { scan() }
+        scan()
     }
 
     private fun askPassword(ssid: String, bssid: String?, open: Boolean) {
@@ -234,6 +251,10 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
 
     override fun onJpeg(data: ByteArray, off: Int, len: Int) = jpegView.submit(data, off, len)
 
+    override fun onPartialJpeg(data: ByteArray, off: Int, len: Int) {
+        if (repairFrames) jpegView.submit(data, off, len, partial = true)
+    }
+
     /** Same behaviour as the original: send every 70 ms while a stick is held, and for 3 s after release. */
     private fun startControlLoop() = scope.launch(Dispatchers.Default) {
         while (isActive) {
@@ -247,15 +268,26 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
     }
 
     private fun startStatusLoop() = scope.launch {
+        var last: CarDriver? = null
         var lastFrames = 0L
+        var lastIncomplete = 0L
+        var lastShown = 0L
         while (isActive) {
             delay(1000)
             val d = driver
-            val fps = if (d != null) d.framesReceived - lastFrames else 0
-            lastFrames = d?.framesReceived ?: 0
+            if (d !== last) { last = d; lastFrames = 0; lastIncomplete = 0 }
+            val frames = d?.framesReceived ?: 0L
+            val incomplete = d?.framesIncomplete ?: 0L
+            val shown = jpegView.framesShown
+            val fps = frames - lastFrames
+            val lost = incomplete - lastIncomplete
+            val shownFps = shown - lastShown
+            lastFrames = frames; lastIncomplete = incomplete; lastShown = shown
             status.text = when {
                 d == null -> wifiText.ifEmpty { "Not connected" }
-                d.framesReceived == 0L -> "${d.name}: connecting video…"
+                frames == 0L && incomplete == 0L -> "${d.name}: connecting video…"
+                // Complete frames, frames lost to missing packets, frames actually drawn.
+                d.countsIncomplete -> "${d.name}: $fps fps · $lost incomplete · $shownFps shown"
                 else -> "${d.name}: $fps fps"
             }
         }
@@ -304,6 +336,11 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
             speedButton.text = if (speedLevel == 0) "Speed: slow" else "Speed: fast"
         }
         bar.addView(speedButton)
+        repairButton = smallButton("Repair: on") {
+            repairFrames = !repairFrames
+            repairButton.text = if (repairFrames) "Repair: on" else "Repair: off"
+        }
+        bar.addView(repairButton)
         bar.addView(smallButton("Log") { logView.visibility = if (logView.visibility == View.VISIBLE) View.GONE else View.VISIBLE })
         bar.addView(smallButton("WiFi") { showWifiPicker() })
         root.addView(bar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
@@ -348,5 +385,9 @@ class MainActivity : Activity(), WifiLink.Listener, VideoSink {
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
         }
+    }
+
+    private companion object {
+        const val PICKER_TITLE = "Pick the car's WiFi"
     }
 }
