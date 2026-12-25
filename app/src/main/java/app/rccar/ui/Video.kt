@@ -164,6 +164,7 @@ class JpegView(context: Context) : View(context) {
     private val lock = Object()
     private var pending: ByteArray? = null
     private var pendingLen = 0
+    private var pendingPartial = false
     private var shown: Bitmap? = null
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dst = Rect()
@@ -182,11 +183,15 @@ class JpegView(context: Context) : View(context) {
         while (running) {
             val len: Int
             val slot: Int
+            val partial: Boolean
+            val previous: Bitmap?
             synchronized(lock) {
                 while (pending == null && running) lock.wait()
                 if (!running) return@Thread
                 val p = pending!!
                 len = pendingLen
+                partial = pendingPartial
+                previous = shown
                 pending = null
                 if (spare.size < len) spare = ByteArray(len)
                 System.arraycopy(p, 0, spare, 0, len)
@@ -195,6 +200,7 @@ class JpegView(context: Context) : View(context) {
             }
             val bmp = decode(spare, len, pool[slot]) ?: continue
             pool[slot] = bmp
+            if (partial && !fillFrom(previous, bmp)) continue
             synchronized(lock) { shown = bmp }
             postInvalidate()
         }
@@ -211,13 +217,36 @@ class JpegView(context: Context) : View(context) {
         }
     }
 
-    fun submit(data: ByteArray, off: Int, len: Int) = synchronized(lock) {
+    /**
+     * The decoder leaves the missing end of a partial JPEG flat mid-grey. Covers it with the same area of
+     * [previous]. Returns false if there is nothing to cover it with or too little of the new picture arrived.
+     */
+    private fun fillFrom(previous: Bitmap?, bmp: Bitmap): Boolean {
+        if (previous == null || previous.width != bmp.width || previous.height != bmp.height) return false
+        val row = IntArray(bmp.width)
+        var y = bmp.height - 1
+        while (y >= 0) {
+            bmp.getPixels(row, 0, bmp.width, 0, y, bmp.width, 1)
+            if (row.any { it != MISSING }) break
+            y -= 8
+        }
+        val keep = y / 16 * 16 // the block row where the data ran out is only partly good
+        if (keep < bmp.height / 3) return false
+        val area = Rect(0, keep, bmp.width, bmp.height)
+        Canvas(bmp).drawBitmap(previous, area, area, null)
+        return true
+    }
+
+    /** [partial] frames are patched with the previous picture, and never replace a complete one still waiting. */
+    fun submit(data: ByteArray, off: Int, len: Int, partial: Boolean = false): Unit = synchronized(lock) {
+        if (partial && pending != null && !pendingPartial) return
         var b = recycleBuf
         if (b == null || b.size < len) b = ByteArray(len + 4096)
         recycleBuf = null
         System.arraycopy(data, off, b, 0, len)
         pending = b
         pendingLen = len
+        pendingPartial = partial
         lock.notifyAll()
     }
 
@@ -242,6 +271,10 @@ class JpegView(context: Context) : View(context) {
         val h = (bmp.height * s).toInt()
         dst.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
         canvas.drawBitmap(bmp, null, dst, paint)
+    }
+
+    private companion object {
+        const val MISSING = 0xFF808080.toInt()
     }
 }
 

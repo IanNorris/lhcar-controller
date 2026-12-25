@@ -18,6 +18,9 @@ interface VideoSink {
 
     /** One complete JPEG image. */
     fun onJpeg(data: ByteArray, off: Int, len: Int)
+
+    /** The intact beginning of a JPEG whose later packets were lost, closed with an end marker. */
+    fun onPartialJpeg(data: ByteArray, off: Int, len: Int) {}
 }
 
 fun interface Logger {
@@ -52,8 +55,13 @@ abstract class CarDriver(protected val sink: VideoSink, private val logger: Logg
     /** Whether this board's driver can tell when a frame was lost. */
     open val countsIncomplete: Boolean get() = false
 
-    protected fun frameArrived() {
+    /** Tells the watchdog that video is still flowing, even if no frame was complete. */
+    protected fun videoAlive() {
         lastFrameAt = System.currentTimeMillis()
+    }
+
+    protected fun frameArrived() {
+        videoAlive()
         framesReceived++
     }
 

@@ -1,6 +1,9 @@
 package app.rccar
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -10,6 +13,7 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import java.io.Closeable
 import java.net.Inet4Address
 
 /**
@@ -131,6 +135,21 @@ class WifiLink(context: Context, private val listener: Listener) {
         current = null
     }
 
+    /** Calls [onResults] on the main thread whenever Android finishes a scan, until closed. */
+    fun watchScanResults(onResults: () -> Unit): Closeable {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) = onResults()
+        }
+        val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
+        if (Build.VERSION.SDK_INT >= 33) {
+            ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            ctx.registerReceiver(receiver, filter)
+        }
+        return Closeable { ctx.unregisterReceiver(receiver) }
+    }
+
+    /** Returns false if Android refused, usually because of its limit on how often apps may scan. */
     @Suppress("DEPRECATION")
     fun startScan() = runCatching { wm.startScan() }.getOrDefault(false)
 
